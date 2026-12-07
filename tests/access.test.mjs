@@ -1,0 +1,51 @@
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {randomBytes} from 'node:crypto';
+import {sampleAnswers} from '../server/rules.mjs';
+const base=process.env.TEST_URL??'http://127.0.0.1:5173';
+if(!/^http:\/\/(localhost|127\.0\.0\.1):\d+$/.test(base))throw Error('Local tests only');
+const vars=readFileSync('.dev.vars','utf8');
+const value=key=>vars.match(new RegExp('^'+key+'="([^"]+)"','m'))?.[1];
+const nonce=()=>randomBytes(24).toString('hex');
+let count=0,sequence=0;
+const check=(name,test)=>{assert.ok(test,name);console.log('PASS '+name);count++;};
+async function req(path,body,cookie='',method=body?'POST':'GET',ip='shared-'+process.pid+'-'+(++sequence)){
+ const r=await fetch(base+path,{method,headers:{Origin:base,'Content-Type':'application/json',Cookie:cookie,'CF-Connecting-IP':ip},body:body?JSON.stringify(body):undefined});
+ return {status:r.status,data:await r.json(),cookie:r.headers.get('set-cookie')?.split(';')[0]??''};
+}
+const admin=(await req('/api/admin/login',{password:value('ADMIN_PASSWORD')})).cookie;
+const password=value('ACCESS_PASSWORD');assert.ok(admin&&password);
+await req('/api/admin/access',{password,days:30},admin);
+try{
+ let r=await req('/api/admin/access');check('密码管理要求管理员身份',r.status===401);
+ r=await req('/api/access-info');check('公开信息只展示状态和保留天数',r.data.enabled&&r.data.days===30&&!r.data.password&&!r.data.password_hash);
+ r=await req('/api/access',{password:'incorrect',consent:true,idempotency:nonce()});check('错误密码拒绝',r.status===401&&!r.cookie);
+ r=await req('/api/access',{password,consent:false,idempotency:nonce()});check('必须明确同意保留说明',r.status===400);
+ r=await req('/api/access',{password,consent:true,idempotency:'guess'});check('会话随机数校验',r.status===400);
+ const payload={password,consent:true,idempotency:nonce()};
+ const [a,retry]=await Promise.all([req('/api/access',payload),req('/api/access',payload)]);
+ check('并发重试只创建同一个会话',a.status===200&&retry.status===200&&a.data.reference===retry.data.reference&&a.cookie===retry.cookie);
+ const b=await req('/api/access',{...payload,idempotency:nonce()});
+ check('同一密码可多次使用，访客之间独立',b.status===200&&a.data.reference!==b.data.reference&&a.cookie!==b.cookie&&a.data.recovery!==b.data.recovery);
+ r=await req('/api/progress',{answers:sampleAnswers(),step:2,revision:0},a.cookie,'PUT');check('访客A可以保存',r.status===200);
+ r=await req('/api/session',null,b.cookie);check('访客B看不到A的作答',r.status===200&&r.data.progress===null);
+ r=await req('/api/report',{answers:sampleAnswers(),revision:1,allowMissing:true},a.cookie);check('访客A可以生成报告',r.status===200&&r.data.report);
+ r=await req('/api/report?id='+a.data.reference,null,b.cookie);check('猜编号不能读取他人报告',r.status===404);
+ r=await req('/api/recovery',{recovery:password});check('通用密码不能恢复私人记录',r.status===400);
+ r=await req('/api/access',{...payload,idempotency:nonce()},a.cookie);check('原浏览器重新输密码继续本人会话',r.data.continued&&r.data.reference===a.data.reference);
+ const c=await req('/api/access',{...payload,idempotency:nonce(),newSession:true},a.cookie);check('共用设备可明确新建另一位学生的记录',c.status===200&&c.data.reference!==a.data.reference);
+ r=await req('/api/recovery',{recovery:a.data.recovery});check('原记录仍可用个人凭据恢复',r.status===200);
+ const recovered=r.cookie;
+ r=await req('/api/access',payload);check('旧幂等请求不能复活已轮换的会话',r.status===409);
+ const changed=password+'-new';r=await req('/api/admin/access',{password:changed,days:7},admin);check('店主可以更新统一密码',r.status===200);
+ r=await req('/api/access',{...payload,idempotency:nonce()});check('旧密码立即拒绝新的访问',r.status===401);
+ r=await req('/api/access',{password:changed,consent:true,idempotency:nonce()});check('新密码立即生效，保留期应用于新记录',r.status===200&&r.data.days===7);
+ r=await req('/api/session',null,recovered);check('换密码不会破坏已有私人记录',r.status===200&&r.data.progress.step===2);
+ r=await req('/api/admin/access',null,admin);check('管理接口不回显密码摘要',r.status===200&&!r.data.password_hash&&!r.data.password);
+ const first=JSON.parse(readFileSync('data/official.jsonl','utf8').split('\n')[0]);
+ r=await req('/api/admin/import-majors',{rows:[first]});check('公开访客不能写官方资料库',r.status===401);
+ r=await req('/api/admin/import-majors',{rows:[first]},admin);check('官方数据可分批幂等导入',r.status===200&&r.data.imported===1);
+ const attempts=[];for(let i=0;i<31;i++)attempts.push(await req('/api/access',{password:'wrong',consent:true,idempotency:nonce()},'','POST','rate-shared-'+process.pid));
+ check('通用密码防爆破限流',attempts.at(-1).status===429);
+ console.log(`${count} shared-access checks passed`);
+}finally{await req('/api/admin/access',{password,days:30},admin);}
